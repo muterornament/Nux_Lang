@@ -155,9 +155,32 @@ make_zip() {
         return
     fi
 
-    # No zip on the build machine. A tar.gz is not a substitute for a Windows user, so the build says what is missing
-    # rather than producing a package with the wrong extension.
-    warn "zip is not installed; cannot build $name.zip"
+    # A Windows runner has no `zip`, and a package that cannot be built on the platform it is for is the one case that must
+    # not be a warning. Compress-Archive is PowerShell's own zip and is always present on Windows.
+    if command -v powershell >/dev/null 2>&1; then
+        # Under Git Bash `pwd` gives /d/a/..., which PowerShell cannot resolve; cygpath is what converts it. Without the
+        # conversion Compress-Archive fails with "not a valid file system path" and the package silently does not exist.
+        win_stage=$(cygpath -w "$(cd "$stage" && pwd)" 2>/dev/null || (cd "$stage" && pwd))
+        win_out=$(cygpath -w "$(cd "$out_dir" && pwd)" 2>/dev/null || (cd "$out_dir" && pwd))
+
+        if powershell -NoProfile -Command \
+            "Compress-Archive -Path '$win_stage\\*' -DestinationPath '$win_out\\$name.zip' -Force" >/dev/null 2>&1; then
+            say "  $output"
+            return
+        fi
+
+        warn "Compress-Archive failed for $name.zip"
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        ( cd "$stage" && python3 -m zipfile -c "$output" . )
+        say "  $output"
+        return
+    fi
+
+    # No zip on the build machine at all. A tar.gz is not a substitute for a Windows user, so the build fails rather than
+    # producing a package with the wrong extension — and an empty artifact that looks like a success.
+    die "no way to build $name.zip on this machine (need zip, powershell or python3)"
 }
 
 # ─── Checksums ─────────────────────────────────────────────────────────────

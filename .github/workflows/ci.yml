@@ -72,6 +72,22 @@ jobs:
           fi
           echo "no retired comment markers"
 
+      - name: Only Nux syntax in the library tree
+        run: |
+          set -eu
+          # The language has one syntax. A module written in another one is code no tool in this repository can read:
+          # it is not compiled, not tested, and not linked, so it is a library in name only.
+          #
+          # This check exists because 31 such files accumulated across nine pull requests without anything noticing. A
+          # dialect guard is cheaper than an audit.
+          if grep -rnE '^[[:space:]]*(pub )?(fn |struct |impl |use |enum |trait |mod |let )' \
+               --include='*.nux' --exclude-dir=native \
+               lib nux/compiler nux/targets boards frameworks examples 2>/dev/null; then
+            echo "::error::files above are not in Nux syntax (fn/struct/use/impl/let are not Nux keywords)"
+            exit 1
+          fi
+          echo "the library tree is one dialect"
+
       - name: Braces and parentheses balance
         run: |
           set -eu
