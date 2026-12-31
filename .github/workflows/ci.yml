@@ -143,14 +143,20 @@ jobs:
             ls -l bootstrap/stage0
             bootstrap/stage0/nuxc --version || true
           else
-            echo "no seed tree in this checkout; nothing to build"
+            echo "::error::bootstrap compiler source tree is missing"
+            exit 1
           fi
+
+          test -x bootstrap/stage0/nuxc || {
+            echo "::error::bootstrap compiler was not produced"
+            exit 1
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: stage0-seed
           path: bootstrap/stage0/
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # ─────────────────────────────────────────────────────────────────────────
   # 3. Suites: one job per suite, so a failure names the suite.
@@ -244,7 +250,7 @@ jobs:
           set -eu
           chmod +x installers/*.sh installers/*/*.sh installers/launcher/*.sh
           installers/build.sh ${{ matrix.platform }} --version "${GITHUB_REF_NAME:-0.6.0}"
-          test -n "$(find dist -maxdepth 1 -type f \\( -name '*.tar.gz' -o -name '*.zip' -o -name '*.deb' \\) -print -quit)" || {
+          test -n "$(find dist -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.deb' \) -print -quit)" || {
             echo "::error::${{ matrix.platform }} builder produced no distributable archive"
             exit 1
           }
