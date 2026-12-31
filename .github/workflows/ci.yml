@@ -205,13 +205,22 @@ jobs:
           name: stage0-seed
           path: bootstrap/stage0
 
+      - name: Restore bootstrap compiler permissions
+        run: |
+          set -eu
+          test -f bootstrap/stage0/nuxc || {
+            echo "::error::seed artifact did not contain bootstrap/stage0/nuxc"
+            find bootstrap/stage0 -maxdepth 2 -type f -print || true
+            exit 1
+          }
+          # GitHub artifact ZIPs do not reliably preserve Unix executable bits.
+          chmod +x bootstrap/stage0/nuxc
+          test -x bootstrap/stage0/nuxc
+
       - name: Verify bootstrap compiler exists
         run: |
           set -eu
-          test -x bootstrap/stage0/nuxc || {
-            echo "::error::seed artifact did not contain executable bootstrap/stage0/nuxc"
-            exit 1
-          }
+          bootstrap/stage0/nuxc --version
 
       - name: Run the suite
         run: |
