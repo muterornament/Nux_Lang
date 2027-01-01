@@ -1,0 +1,785 @@
+# lang::depgraph2 — the dependency graph, fine-grained, audited, secured
+#
+# The first module graph knew one thing: module imports module. This one
+# knows more, and the three words in the title are the design:
+#
+#   fine-grained — nodes are modules *and* the symbols inside them, and an
+#       edge can point at one symbol. A module that uses only `f` from
+#       `a.nux` does not recheck when `g` changes, which the coarse graph
+#       could never say. A module-level import still means "any change
+#       inside reaches me", so narrowing never loses a real dependency.
+#
+#   audited — the graph is also a list of findings. audit() walks it and
+#       returns every issue with a code and a severity: cycles (with the
+#       actual path, so a diagnostic can print it as-is), tampered pins,
+#       undeclared capabilities, call edges aimed at whole modules,
+#       modules nobody ever verified. worst is the one number a CI gate
+#       reads.
+#
+#   secured — every node carries a capability bitmask (io / net / fs /
+#       unsafe), and the audit enforces two escalation rules: a direct
+#       import must not grant more capability than the importer declares,
+#       and — the transitive rule that catches what the direct rule
+#       misses — no module may *reach* more capability than it declares,
+#       through any chain, however long. Content integrity is the same
+#       story: set_source hashes the text, commit pins the digest, and an
+#       edge can pin the digest it was built against, so a dependency that
+#       changed underneath is a tampered pin, not a wrong answer.
+#
+# Propagation keeps the contract the first graph set: same inputs, same
+# plan, every run, and the recheck list never runs a module before the
+# modules it imports.
+
+# ─── Constants ──────────────────────────────────────────────────────────────
+
+# Node kinds.
+var DG2_MODULE: i64 = 0;
+var DG2_SYMBOL: i64 = 1;
+
+# Edge kinds. IMPORT and USE may point anywhere; CALL must point at a
+# symbol, because calling a whole module is not a thing a checker can
+# resolve, and pretending otherwise hides the mistake.
+var DG2_IMPORT: i64 = 0;
+var DG2_USE: i64 = 1;
+var DG2_CALL: i64 = 2;
+
+# Severity ladder, in the order a CI gate reads it.
+var DG2_INFO: i64 = 0;
+var DG2_WARN: i64 = 1;
+var DG2_ERROR: i64 = 2;
+
+# Capability bits. A node declares what it is allowed to touch; the audit
+# holds every path to the declared set.
+var DG2_CAP_IO: i64 = 1;
+var DG2_CAP_NET: i64 = 2;
+var DG2_CAP_FS: i64 = 4;
+var DG2_CAP_UNSAFE: i64 = 8;
+
+# Issue codes. E = must fix, W = should fix. Codes are a contract, the
+# way the diagnostics module's are: the suite pins them by number.
+var DG2_E_CYCLE: i64 = 101;          # circular dependency
+var DG2_E_PIN_MISMATCH: i64 = 102;   # pinned digest no longer matches target
+var DG2_E_CAP_DIRECT: i64 = 103;     # import grants undeclared capability
+var DG2_W_GRANULARITY: i64 = 104;    # call edge targets a whole module
+var DG2_W_UNVERIFIED: i64 = 105;     # module with no committed digest
+var DG2_W_PIN_UNVERIFIED: i64 = 107; # pin set, target has no digest yet
+var DG2_E_CAP_REACH: i64 = 108;      # transitive reach exceeds declared set
+
+# ─── Hashing ────────────────────────────────────────────────────────────────
+
+# FNV-1a over 64 bits, the same constants std/collections and the merkle
+# ledger use, so a digest here is comparable with a digest there. u64
+# arithmetic wraps, which is the point: the hash is the value.
+func dg2_fnv(text: &str) -> u64 {
+    var h: u64 = 14695981039346656037;
+    var i: i64 = 0;
+    while (i < text.len) {
+        h = h ^ (text.byte_at(i) as u64);
+        h = h * 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+# Byte-wise text equality. The graph compares names a lot, and string
+# equality is spelled out byte by byte, the way the suites do it.
+func dg2_eq(a: &str, b: &str) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: i64 = 0;
+    while (i < a.len) {
+        if (a.byte_at(i) != b.byte_at(i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+# ─── Data ───────────────────────────────────────────────────────────────────
+
+# One finding: a code, a severity, the node or edge it is about, and one
+# short sentence. Positions belong to the diagnostics module; this module
+# names graph objects by id and lets the caller map ids to names.
+class Issue2 {
+    var code: i64;
+    var severity: i64;
+    var about: i64;      # node id or edge id, whichever the code says
+    var note: &str;
+
+    func init(c: i64, sev: i64, about: i64, note: &str) -> Issue2 {
+        var i = Issue2 { };
+        i.code = c;
+        i.severity = sev;
+        i.about = about;
+        i.note = note;
+        return i;
+    }
+}
+
+# The answer to an audit: the findings, and the worst severity among
+# them. Empty issues with worst DG2_INFO is a clean graph.
+class AuditResult {
+    var issues: Vec[Issue2];
+    var worst: i64;
+
+    func init() -> AuditResult {
+        var r = AuditResult { };
+        r.issues = Vec[Issue2].new();
+        r.worst = 0;
+        return r;
+    }
+
+    func issue_count() -> i64 {
+        return this.issues.len;
+    }
+}
+
+# The answer to a cycle query: whether one exists and the actual path —
+# a -> b -> c -> a comes back as [a, b, c, a] — so a diagnostic can
+# print it as-is. Empty path when the graph is clean.
+class CycleResult {
+    var found: bool;
+    var path: Vec[i64];
+
+    func init() -> CycleResult {
+        var r = CycleResult { };
+        r.found = false;
+        r.path = Vec[i64].new();
+        return r;
+    }
+
+    func path_len() -> i64 {
+        return this.path.len;
+    }
+}
+
+# The graph. Parallel node tables and edge tables, all plain vectors:
+# rows never move, an id is forever. Names are pushed once and read by
+# index; everything numeric lives in i64/u64 tables the audit and the
+# plan scan directly.
+class DepGraph2 {
+    var n_name: Vec[&str];
+    var n_kind: Vec[i64];       # DG2_MODULE / DG2_SYMBOL
+    var n_owner: Vec[i64];      # modules own themselves; symbols name theirs
+    var n_digest: Vec[u64];     # digest of the current content
+    var n_digested: Vec[i64];   # 1 once a commit happened at least once
+    var n_caps: Vec[i64];       # declared capability bits
+    var n_touched: Vec[i64];    # 1 when source was set or the node touched
+    var n_committed: Vec[u64];  # the digest the last clean check saw
+
+    var e_from: Vec[i64];
+    var e_to: Vec[i64];
+    var e_kind: Vec[i64];
+    var e_pinned: Vec[u64];
+    var e_pinned_set: Vec[i64];
+
+    func init() -> DepGraph2 {
+        var g = DepGraph2 { };
+        g.n_name = Vec[&str].new();
+        g.n_kind = Vec[i64].new();
+        g.n_owner = Vec[i64].new();
+        g.n_digest = Vec[u64].new();
+        g.n_digested = Vec[i64].new();
+        g.n_caps = Vec[i64].new();
+        g.n_touched = Vec[i64].new();
+        g.n_committed = Vec[u64].new();
+        g.e_from = Vec[i64].new();
+        g.e_to = Vec[i64].new();
+        g.e_kind = Vec[i64].new();
+        g.e_pinned = Vec[u64].new();
+        g.e_pinned_set = Vec[i64].new();
+        return g;
+    }
+
+    func count() -> i64 {
+        return this.n_name.len;
+    }
+
+    func edge_count() -> i64 {
+        return this.e_from.len;
+    }
+
+    func name_of(id: i64) -> &str {
+        if (id < 0 || id >= this.n_name.len) { return "?"; }
+        return this.n_name[id];
+    }
+
+    func kind_of(id: i64) -> i64 {
+        if (id < 0 || id >= this.n_kind.len) { return -1; }
+        return this.n_kind[id];
+    }
+
+    func owner_of(id: i64) -> i64 {
+        if (id < 0 || id >= this.n_owner.len) { return -1; }
+        return this.n_owner[id];
+    }
+
+    func caps_of(id: i64) -> i64 {
+        if (id < 0 || id >= this.n_caps.len) { return -1; }
+        return this.n_caps[id];
+    }
+
+    # Register a module. A repeated name is refused: two nodes for one
+    # file would split its results. A module owns itself.
+    func add_module(name: &str) -> i64 {
+        var i: i64 = 0;
+        while (i < this.n_name.len) {
+            if (this.n_kind[i] == DG2_MODULE) {
+                if (dg2_eq(this.n_name[i], name)) { return -1; }
+            }
+            i += 1;
+        }
+        var id = this.n_name.len;
+        var g1 = this.n_name.push(name);
+        var g2 = this.n_kind.push(DG2_MODULE);
+        var g3 = this.n_owner.push(id);
+        var g4 = this.n_digest.push(0);
+        var g5 = this.n_digested.push(0);
+        var g6 = this.n_caps.push(0);
+        var g7 = this.n_touched.push(0);
+        var g8 = this.n_committed.push(0);
+        return id;
+    }
+
+    # Register a symbol inside a module. The owner must exist and be a
+    # module; two symbols with one name in one module are refused,
+    # because a use edge could not say which one it meant.
+    func add_symbol(owner: i64, name: &str) -> i64 {
+        if (owner < 0 || owner >= this.n_name.len) { return -1; }
+        if (this.n_kind[owner] != DG2_MODULE) { return -2; }
+        var i: i64 = 0;
+        while (i < this.n_name.len) {
+            if (this.n_kind[i] == DG2_SYMBOL) {
+                if (this.n_owner[i] == owner) {
+                    if (dg2_eq(this.n_name[i], name)) { return -3; }
+                }
+            }
+            i += 1;
+        }
+        var id = this.n_name.len;
+        var g1 = this.n_name.push(name);
+        var g2 = this.n_kind.push(DG2_SYMBOL);
+        var g3 = this.n_owner.push(owner);
+        var g4 = this.n_digest.push(0);
+        var g5 = this.n_digested.push(0);
+        var g6 = this.n_caps.push(0);
+        var g7 = this.n_touched.push(0);
+        var g8 = this.n_committed.push(0);
+        return id;
+    }
+
+    # Record new content. The text is hashed here — callers never carry
+    # digests around — and the node is marked touched. An unknown id is
+    # refused rather than stored.
+    func set_source(id: i64, text: &str) -> i64 {
+        if (id < 0 || id >= this.n_name.len) { return -1; }
+        this.n_digest[id] = dg2_fnv(text);
+        this.n_touched[id] = 1;
+        return 0;
+    }
+
+    # A clean check of this content: the node's result is valid here.
+    func commit(id: i64) -> i64 {
+        if (id < 0 || id >= this.n_name.len) { return -1; }
+        this.n_committed[id] = this.n_digest[id];
+        this.n_digested[id] = 1;
+        this.n_touched[id] = 0;
+        return 0;
+    }
+
+    # Mark for evaluation without changing content. The hash still
+    # decides: a touch whose digest did not move cannot seed a recheck.
+    func touch(id: i64) -> i64 {
+        if (id < 0 || id >= this.n_name.len) { return -1; }
+        this.n_touched[id] = 1;
+        return 0;
+    }
+
+    func is_dirty(id: i64) -> bool {
+        if (id < 0 || id >= this.n_name.len) { return false; }
+        if (this.n_touched[id] != 1) { return false; }
+        return this.n_digest[id] != this.n_committed[id];
+    }
+
+    # Declare a capability. Declaring is additive and idempotent.
+    func declare_cap(id: i64, bit: i64) -> i64 {
+        if (id < 0 || id >= this.n_name.len) { return -1; }
+        if (bit <= 0 || bit > DG2_CAP_UNSAFE) { return -2; }
+        this.n_caps[id] = this.n_caps[id] | bit;
+        return 0;
+    }
+
+    # from depends on to. Refusals: -1 bad id, -2 self edge (a cycle of
+    # one is a diagnostic, not a graph shape), -3 duplicate pair (twice
+    # the edge would double every propagation), -4 a CALL edge aimed at a
+    # module, -5 an unknown kind. Returns the edge id.
+    func add_edge(from: i64, to: i64, kind: i64) -> i64 {
+        if (from < 0 || from >= this.n_name.len) { return -1; }
+        if (to < 0 || to >= this.n_name.len) { return -1; }
+        if (from == to) { return -2; }
+        if (kind < DG2_IMPORT || kind > DG2_CALL) { return -5; }
+        var i: i64 = 0;
+        while (i < this.e_from.len) {
+            if (this.e_from[i] == from) {
+                if (this.e_to[i] == to) { return -3; }
+            }
+            i += 1;
+        }
+        if (kind == DG2_CALL) {
+            if (this.n_kind[to] != DG2_SYMBOL) { return -4; }
+        }
+        var eid = this.e_from.len;
+        var g1 = this.e_from.push(from);
+        var g2 = this.e_to.push(to);
+        var g3 = this.e_kind.push(kind);
+        var g4 = this.e_pinned.push(0);
+        var g5 = this.e_pinned_set.push(0);
+        return eid;
+    }
+
+    # Pin an edge to the digest the dependent was built against. The pin
+    # is the tamper tripwire: when the target's digest moves, the audit
+    # says so by code, instead of the build quietly using different bytes.
+    func pin_edge(edge: i64, digest: u64) -> i64 {
+        if (edge < 0 || edge >= this.e_from.len) { return -1; }
+        this.e_pinned[edge] = digest;
+        this.e_pinned_set[edge] = 1;
+        return 0;
+    }
+}
+
+# ─── Cycles ─────────────────────────────────────────────────────────────────
+
+# The actual cycle, as a node path that starts and ends on the same id.
+# Empty path when the graph is clean. Starts scanned in id order, edges
+# scanned in edge order, so the same graph always yields the same path.
+#
+# Iterative depth-first with colors: white is unvisited, gray is on the
+# current path, black is fully explored. A gray neighbor closes the
+# cycle; black ones are skipped, which is also what makes the walk
+# terminate. The path is managed with an explicit length: entries past
+# it are stale and never read, so no removal primitive is needed.
+func dg2_find_cycle(g) -> CycleResult {
+    var res = CycleResult.init();
+    var n = g.count();
+    if (n == 0) { return res; }
+
+    var start: i64 = 0;
+    while (start < n) {
+        var color = Vec[i64].new();
+        var path = Vec[i64].new();
+        var stack = Vec[i64].new();
+        var plen: i64 = 0;
+        var top: i64 = 0;
+        var i: i64 = 0;
+        while (i < n) {
+            var z = color.push(0);
+            i += 1;
+        }
+        var s1 = stack.push(start);
+        top = 1;
+        color[start] = 1;
+        var p1 = path.push(start);
+        plen = 1;
+
+        while (top > 0) {
+            var cur = stack[top - 1];
+
+            # find the next move from cur: an unvisited dependent, or a
+            # gray one, which closes the cycle
+            var nxt: i64 = -1;
+            var k: i64 = 0;
+            while (k < g.e_from.len) {
+                if (g.e_from[k] == cur) {
+                    var cand = g.e_to[k];
+                    if (color[cand] == 1) {
+                        # gray: the cycle is the path slice from cand
+                        var at: i64 = 0;
+                        var saw: i64 = 0;
+                        while (at < plen) {
+                            if (path[at] == cand) {
+                                saw = 1;
+                                break;
+                            }
+                            at += 1;
+                        }
+                        if (saw == 1) {
+                            var j: i64 = at;
+                            while (j < plen) {
+                                var c1 = res.path.push(path[j]);
+                                j += 1;
+                            }
+                            var c2 = res.path.push(cand);
+                            res.found = true;
+                            return res;
+                        }
+                    }
+                    if (color[cand] == 0) { nxt = cand; }
+                }
+                k += 1;
+            }
+
+            if (nxt >= 0) {
+                color[nxt] = 1;
+                var s2 = stack.push(nxt);
+                top += 1;
+                var p2 = path.push(nxt);
+                plen += 1;
+            }
+            else {
+                # exhausted: mark black and backtrack. Stack entries past
+                # the top and path entries past plen are never read.
+                color[cur] = 2;
+                top = top - 1;
+                plen = plen - 1;
+            }
+        }
+        start += 1;
+    }
+    return res;
+}
+
+# ─── Reachability ───────────────────────────────────────────────────────────
+
+# Fill seen with a 0/1 mark for every node reachable from src by
+# following "depends on" edges, src itself included. The audit's
+# transitive-escalation check is one of these per module; the plan's
+# connected set is built the same way, over the reverse direction.
+func dg2_reach_from(g, src: i64, seen) {
+    var n = g.count();
+    var i: i64 = 0;
+    while (i < n) {
+        var z = seen.push(0);
+        i += 1;
+    }
+    if (src < 0 || src >= n) { return; }
+
+    var work = Vec[i64].new();
+    var w1 = work.push(src);
+    seen[src] = 1;
+    var head: i64 = 0;
+    while (head < work.len) {
+        var cur = work[head];
+        head += 1;
+        var k: i64 = 0;
+        while (k < g.e_from.len) {
+            if (g.e_from[k] == cur) {
+                var nxt = g.e_to[k];
+                if (seen[nxt] == 0) {
+                    seen[nxt] = 1;
+                    var w2 = work.push(nxt);
+                }
+            }
+            k += 1;
+        }
+    }
+    return;
+}
+
+# ─── The audit ──────────────────────────────────────────────────────────────
+
+# Walk everything and return every finding, in a fixed order: the cycle
+# first, then per-edge findings in edge order, then the per-module
+# escalation findings in id order, then the unverified modules. Same
+# graph, same list, every call.
+func dg2_audit(g) -> AuditResult {
+    var out = AuditResult.init();
+
+    # 1. Cycle. One finding names the shape; find_cycle has the path.
+    var cyc = dg2_find_cycle(g);
+    if (cyc.found) {
+        var i1 = out.issues.push(Issue2.init(DG2_E_CYCLE, DG2_ERROR, 0,
+            "circular dependency"));
+        out.worst = DG2_ERROR;
+    }
+
+    # 2. Per edge: tampered pins, unverified pins, granularity.
+    var e: i64 = 0;
+    while (e < g.e_from.len) {
+        if (g.e_pinned_set[e] == 1) {
+            var target = g.e_to[e];
+            if (g.n_digested[target] == 0) {
+                var i2 = out.issues.push(Issue2.init(DG2_W_PIN_UNVERIFIED, DG2_WARN, e,
+                    "pin set against a target with no committed digest"));
+                if (out.worst < DG2_WARN) { out.worst = DG2_WARN; }
+            }
+            else {
+                if (g.n_digest[target] != g.e_pinned[e]) {
+                    var i3 = out.issues.push(Issue2.init(DG2_E_PIN_MISMATCH, DG2_ERROR, e,
+                        "pinned digest no longer matches the target"));
+                    out.worst = DG2_ERROR;
+                }
+            }
+        }
+        if (g.e_kind[e] == DG2_CALL) {
+            if (g.n_kind[g.e_to[e]] != DG2_SYMBOL) {
+                var i4 = out.issues.push(Issue2.init(DG2_W_GRANULARITY, DG2_WARN, e,
+                    "call edge targets a whole module"));
+                if (out.worst < DG2_WARN) { out.worst = DG2_WARN; }
+            }
+        }
+        e += 1;
+    }
+
+    # 3. Direct escalation, per import edge: the target's capabilities
+    #    must be a subset of the importer's declared set.
+    e = 0;
+    while (e < g.e_from.len) {
+        if (g.e_kind[e] == DG2_IMPORT) {
+            var grantee = g.e_from[e];
+            var extra = g.n_caps[g.e_to[e]] & ~g.n_caps[grantee];
+            if (extra != 0) {
+                var i5 = out.issues.push(Issue2.init(DG2_E_CAP_DIRECT, DG2_ERROR, e,
+                    "direct import grants capability the importer does not declare"));
+                out.worst = DG2_ERROR;
+            }
+        }
+        e += 1;
+    }
+
+    # 4. Transitive escalation, per module: everything reachable through
+    #    any chain must fit the declared set. This is the rule the direct
+    #    check misses, and the one that stops capability laundering.
+    var m: i64 = 0;
+    while (m < g.count()) {
+        if (g.n_kind[m] == DG2_MODULE) {
+            var reach = Vec[i64].new();
+            dg2_reach_from(g, m, reach);
+            var found: i64 = 0;
+            var i: i64 = 0;
+            while (i < reach.len) {
+                if (reach[i] == 1) {
+                    if (i != m) {
+                        var extra2 = g.n_caps[i] & ~g.n_caps[m];
+                        if (extra2 != 0) { found = 1; }
+                    }
+                }
+                i += 1;
+            }
+            if (found == 1) {
+                var i6 = out.issues.push(Issue2.init(DG2_E_CAP_REACH, DG2_ERROR, m,
+                    "reachable capability exceeds the declared set"));
+                out.worst = DG2_ERROR;
+            }
+        }
+        m += 1;
+    }
+
+    # 5. Unverified modules: a module nobody ever committed has no result
+    #    worth reusing, and the audit says so at warning level.
+    var n: i64 = 0;
+    while (n < g.count()) {
+        if (g.n_kind[n] == DG2_MODULE) {
+            if (g.n_digested[n] == 0) {
+                var i7 = out.issues.push(Issue2.init(DG2_W_UNVERIFIED, DG2_WARN, n,
+                    "module has no committed digest"));
+                if (out.worst < DG2_WARN) { out.worst = DG2_WARN; }
+            }
+        }
+        n += 1;
+    }
+    return out;
+}
+
+# ─── The plan ───────────────────────────────────────────────────────────────
+
+class RecheckPlan2 {
+    var recheck: Vec[i64];   # module ids, in dependency order
+    var reuse: Vec[i64];     # touched modules the change never reached
+    var seeds: i64;
+    var reached: i64;        # nodes the change touched, transitively
+
+    func init() -> RecheckPlan2 {
+        var p = RecheckPlan2 { };
+        p.recheck = Vec[i64].new();
+        p.reuse = Vec[i64].new();
+        p.seeds = 0;
+        p.reached = 0;
+        return p;
+    }
+
+    func recheck_len() -> i64 {
+        return this.recheck.len;
+    }
+
+    func reuse_len() -> i64 {
+        return this.reuse.len;
+    }
+
+    func in_recheck(id: i64) -> bool {
+        var i: i64 = 0;
+        while (i < this.recheck.len) {
+            if (this.recheck[i] == id) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    func in_reuse(id: i64) -> bool {
+        var i: i64 = 0;
+        while (i < this.reuse.len) {
+            if (this.reuse[i] == id) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+}
+
+# Are all of module m's direct dependencies already placed? Recomputed
+# from the edge list each time: the graph is small enough that a scan
+# beats maintaining an adjacency table, and the answer stays exact when
+# edges are added between rounds. Self-deps are skipped — they are a
+# cycle, and the cycle is reported elsewhere.
+func dg2_deps_placed(g, m: i64, mods, placed) -> bool {
+    var k: i64 = 0;
+    while (k < g.e_from.len) {
+        if (g.e_from[k] == m) {
+            var dep = g.n_owner[g.e_to[k]];
+            if (dep != m) {
+                var j: i64 = 0;
+                while (j < mods.len) {
+                    if (mods[j] == dep) {
+                        if (placed[j] == 0) { return false; }
+                    }
+                    j += 1;
+                }
+            }
+        }
+        k += 1;
+    }
+    return true;
+}
+
+# Topological order over the modules, dependency-first: a module always
+# follows the modules it imports. Edges are read module-to-module (a
+# symbol edge counts as an edge between owners), so the order is defined
+# even when the fine edges are what changed. Repeated id-order scans;
+# ties resolve by id, and the same graph always comes out the same.
+# Modules stuck in a cycle are left out — the plan never runs them.
+func dg2_topo(g, order) {
+    var n = g.count();
+
+    var mods = Vec[i64].new();
+    var placed = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < n) {
+        if (g.n_kind[i] == DG2_MODULE) {
+            var p0 = mods.push(i);
+            var p1 = placed.push(0);
+        }
+        i += 1;
+    }
+
+    var progress: i64 = 1;
+    while (progress == 1) {
+        progress = 0;
+        i = 0;
+        while (i < mods.len) {
+            if (placed[i] == 0) {
+                if (dg2_deps_placed(g, mods[i], mods, placed)) {
+                    var p2 = order.push(mods[i]);
+                    placed[i] = 1;
+                    progress = 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    return;
+}
+
+# The fine-grained plan. Seeds are touched nodes whose digest moved since
+# their last clean check — a changed symbol seeds just as a changed module
+# does. From a seed, the change reaches every node that depends on it, and
+# every node that depends on its owner, transitively; the recheck set is
+# the owner modules of everything reached, ordered by the topological
+# order restricted to it. A touched module the change never reached is
+# named in reuse, and nothing else is even looked at.
+func dg2_plan(g) -> RecheckPlan2 {
+    var plan = RecheckPlan2.init();
+    var n = g.count();
+
+    var is_seed = Vec[i64].new();
+    var i: i64 = 0;
+    while (i < n) {
+        var s: i64 = 0;
+        if (g.n_touched[i] == 1) {
+            if (g.n_digest[i] != g.n_committed[i]) { s = 1; }
+        }
+        var p0 = is_seed.push(s);
+        if (s == 1) { plan.seeds += 1; }
+        i += 1;
+    }
+
+    # Propagate over users: an edge to a reached node pulls its source in,
+    # and an edge to a reached symbol's owner pulls its source in too.
+    var in_set = Vec[i64].new();
+    var work = Vec[i64].new();
+    i = 0;
+    while (i < n) {
+        var p1 = in_set.push(is_seed[i]);
+        if (is_seed[i] == 1) {
+            var p2 = work.push(i);
+        }
+        i += 1;
+    }
+    var head: i64 = 0;
+    while (head < work.len) {
+        var cur = work[head];
+        head += 1;
+        plan.reached += 1;
+
+        # users of the node itself
+        var k: i64 = 0;
+        while (k < g.e_to.len) {
+            if (g.e_to[k] == cur) {
+                var u = g.e_from[k];
+                if (in_set[u] == 0) {
+                    in_set[u] = 1;
+                    var p3 = work.push(u);
+                }
+            }
+            k += 1;
+        }
+        # users of the owner: a module-level import means "any change
+        # inside reaches me"
+        if (g.n_kind[cur] == DG2_SYMBOL) {
+            var owner = g.n_owner[cur];
+            k = 0;
+            while (k < g.e_to.len) {
+                if (g.e_to[k] == owner) {
+                    var u2 = g.e_from[k];
+                    if (in_set[u2] == 0) {
+                        in_set[u2] = 1;
+                        var p4 = work.push(u2);
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+
+    # Touched modules the change never reached are reused.
+    i = 0;
+    while (i < n) {
+        if (g.n_kind[i] == DG2_MODULE) {
+            if (g.n_touched[i] == 1) {
+                if (in_set[i] == 0) {
+                    var p5 = plan.reuse.push(i);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    # Order the reached modules by the topological order.
+    var order = Vec[i64].new();
+    dg2_topo(g, order);
+    i = 0;
+    while (i < order.len) {
+        var m = order[i];
+        if (in_set[m] == 1) {
+            var p6 = plan.recheck.push(m);
+        }
+        i += 1;
+    }
+    return plan;
+}
