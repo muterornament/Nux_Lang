@@ -1,0 +1,399 @@
+# std::zpack — language files and resources, packed far too small to care
+#
+# Nux ships its language as data: keyword tables, diagnostic texts, the
+# lexer's character classes, the prelude. Blood carries the same cargo as
+# loose files that measure in kilobytes apiece; Nux carries it as one
+# bundle that must fit in a budget a fraction of that. This module is the
+# compressor and the bundle format that make the budget real:
+#
+#   zp_compress / zp_decompress   LZSS over a 4 KiB window: repeated text
+#                 becomes (distance, length) pairs, first occurrences stay
+#                 literal. Language-shaped input — tables, texts, lists —
+#                 is exactly the input this wins on.
+#   ZEntry / zp_pack / zp_entry   named entries in one byte bundle with a
+#                 fixed magic, so the runtime loads the language from a
+#                 single flat blob instead of a file tree.
+#   zp_report     the packed/raw ratio, in per-mille, so a size budget can
+#                 be asserted in a test instead of eyeballed in a shell.
+#
+# Byte streams are vectors of i64 holding values 0..255, one cast at the
+# string boundary and integer math everywhere else — no u8 arithmetic to
+# overflow in a length field. Safety is the other half. The decompressor
+# never trusts the input: a match may not reference output that was not
+# written, the produced length must equal the declared raw length
+# exactly, and every bundle walk validates declared sizes against the
+# real blob length before a byte is copied. A corrupt or hostile blob
+# fails by code, never by reading past the end or allocating forever.
+
+# ─── Constants ──────────────────────────────────────────────────────────────
+
+# LZSS shape. The window is what a 12-bit distance can name; the match
+# length range is what a 4-bit length can name after the bias.
+var ZP_WINDOW: i64 = 4096;
+var ZP_MIN_MATCH: i64 = 3;
+var ZP_MAX_MATCH: i64 = 18;
+
+# The bundle magic: "NuxZPK1". Nothing without it is a bundle.
+var ZP_MAGIC0: i64 = 78;    # N
+var ZP_MAGIC1: i64 = 117;   # u
+var ZP_MAGIC2: i64 = 120;   # x
+var ZP_MAGIC3: i64 = 90;    # Z
+var ZP_MAGIC4: i64 = 80;    # P
+var ZP_MAGIC5: i64 = 75;    # K
+var ZP_MAGIC6: i64 = 49;    # 1
+
+# One entry may declare at most this much raw output. The bound exists so
+# a hostile length field cannot turn a small blob into a huge allocation;
+# real language resources sit far, far below it.
+var ZP_MAX_ENTRY: i64 = 1048576;
+
+# The size budget for the packed language resource bundle, in bytes. This
+# is the number the Blood comparison comes down to: the whole packed
+# vocabulary of the language — keywords, diagnostics, lexer tables, the
+# prelude — must land under it, where the equivalent loose files measure
+# in kilobytes. The suite asserts the budget, so the language cannot grow
+# past it silently.
+var ZP_RESOURCE_BUDGET: i64 = 1536;
+
+# Flag-bit values, MSB first: bit i of a flag byte marks token i of its
+# group — 1 literal, 0 match. A table, because a shift instruction is not
+# worth a dependency when a constant buys certainty.
+var ZP_BIT: [i64; 8] = [128, 64, 32, 16, 8, 4, 2, 1];
+
+# ─── Hashing ────────────────────────────────────────────────────────────────
+
+# The house FNV-1a 64, the same constants std/collections and
+# lang::depgraph2 use. Entry names are hashed, not stored: the bundle
+# keys entries by digest, which keeps the format binary end to end.
+func zp_fnv(text: &str) -> u64 {
+    var h: u64 = 14695981039346656037;
+    var i: i64 = 0;
+    while (i < text.len) {
+        h = h ^ (text.byte_at(i) as u64);
+        h = h * 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+# ─── LZSS ───────────────────────────────────────────────────────────────────
+
+# Compress data into out as an LZSS stream: groups of up to 8 tokens,
+# each group headed by a flag byte (MSB first, 1 = literal, 0 = match),
+# literal tokens as one byte, match tokens as two bytes carrying a 12-bit
+# distance and a 4-bit length. Deterministic: the longest match wins, and
+# among equal lengths the nearest one wins, because scanning runs from
+# the closest predecessor backward and only a strictly longer match
+# replaces it.
+func zp_compress(data, out) {
+    var n = data.len;
+
+    # pass 1: encode every position as a token in two parallel tables —
+    # one kind flag per token (1 literal, 0 match) and one flat payload
+    # run (one value for a literal, two for a match). The split matters:
+    # a token's size in the payload run depends on its kind, so the
+    # packer below walks the kind table for the count and the payload
+    # table for the bytes, and never confuses the two.
+    var tok_flag = Vec[i64].new();
+    var tok_payload = Vec[i64].new();
+    var pos: i64 = 0;
+    while (pos < n) {
+        var best_len: i64 = 0;
+        var best_off: i64 = 0;
+        var limit = n - pos;
+        if (limit > ZP_MAX_MATCH) { limit = ZP_MAX_MATCH; }
+
+        var j = pos - 1;
+        while (j >= 0) {
+            if (pos - j > ZP_WINDOW) { break; }
+            var l: i64 = 0;
+            while (l < limit) {
+                if (data[j + l] != data[pos + l]) { break; }
+                l += 1;
+            }
+            if (l > best_len) {
+                best_len = l;
+                best_off = pos - j;
+            }
+            j = j - 1;
+        }
+
+        if (best_len >= ZP_MIN_MATCH) {
+            # distance 1..4096 and length 3..18, packed into two bytes:
+            # b1 = top 8 bits of (distance - 1), b2 = low 4 bits of the
+            # distance shifted up beside the length bias
+            var om1 = best_off - 1;
+            var f1 = tok_flag.push(0);
+            var v1 = tok_payload.push(om1 / 16);
+            var v2 = tok_payload.push(((om1 % 16) * 16) + (best_len - ZP_MIN_MATCH));
+            pos = pos + best_len;
+        }
+        else {
+            var f2 = tok_flag.push(1);
+            var v3 = tok_payload.push(data[pos]);
+            pos += 1;
+        }
+    }
+
+    # pass 2: pack the tokens into flag-byte groups, MSB first
+    var k: i64 = 0;
+    var pi: i64 = 0;
+    while (k < tok_flag.len) {
+        var flags: i64 = 0;
+        var bit: i64 = 0;
+        var group = Vec[i64].new();
+        while (bit < 8) {
+            if (k >= tok_flag.len) { break; }
+            if (tok_flag[k] == 1) {
+                flags = flags + ZP_BIT[bit];
+                var g1 = group.push(tok_payload[pi]);
+                pi += 1;
+            }
+            else {
+                var g2 = group.push(tok_payload[pi]);
+                var g3 = group.push(tok_payload[pi + 1]);
+                pi += 2;
+            }
+            k += 1;
+            bit += 1;
+        }
+        var o1 = out.push(flags);
+        var q: i64 = 0;
+        while (q < group.len) {
+            var o2 = out.push(group[q]);
+            q += 1;
+        }
+    }
+    return;
+}
+
+# Decompress an LZSS stream into out, which must be exactly raw_len
+# values long when this returns 0. Every claim is checked before it is
+# honored: a match may not reference output that was not written, the
+# copy may not run past the declared length, and the stream may not stop
+# early or run long. Codes: -1 literal overruns, -2 truncated match, -3
+# distance before the start, -4 match overruns, -5 length mismatch, -6
+# declaration past the entry cap.
+func zp_decompress(data, raw_len: i64, out) -> i64 {
+    if (raw_len < 0 || raw_len > ZP_MAX_ENTRY) { return -6; }
+    var ip: i64 = 0;
+    var produced: i64 = 0;
+
+    while (ip < data.len) {
+        var flags = data[ip];
+        ip += 1;
+        var bit: i64 = 0;
+        while (bit < 8) {
+            if (ip >= data.len) { break; }
+            if ((flags & ZP_BIT[bit]) != 0) {
+                # literal
+                if (produced + 1 > raw_len) { return -1; }
+                var o1 = out.push(data[ip]);
+                ip += 1;
+                produced += 1;
+            }
+            else {
+                # match: two bytes, distance then length
+                if (ip + 2 > data.len) { return -2; }
+                var b1 = data[ip];
+                var b2 = data[ip + 1];
+                ip += 2;
+                var off = (b1 * 16) + (b2 / 16) + 1;
+                var ln = (b2 % 16) + ZP_MIN_MATCH;
+                if (off > produced) { return -3; }
+                if (produced + ln > raw_len) { return -4; }
+                var k: i64 = 0;
+                while (k < ln) {
+                    var o2 = out.push(out[produced - off + k]);
+                    k += 1;
+                }
+                produced += ln;
+            }
+            bit += 1;
+        }
+    }
+    if (produced != raw_len) { return -5; }
+    return 0;
+}
+
+# The packed/raw ratio in per-mille: 350 means "a third of the size".
+# Zero raw input is a zero ratio, not a division by zero.
+func zp_report(raw_len: i64, packed_len: i64) -> i64 {
+    if (raw_len <= 0) { return 0; }
+    return (packed_len * 1000) / raw_len;
+}
+
+# Byte-wise equality, for the roundtrip assertions.
+func zp_bytes_equal(a, b) -> bool {
+    if (a.len != b.len) { return false; }
+    var i: i64 = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+# ─── The bundle ─────────────────────────────────────────────────────────────────────
+
+# One named entry. The caller compresses the payload itself (usually with
+# zp_compress) and records the raw length the decompressor will hold it
+# to; pack writes the hash of the name rather than the name.
+class ZEntry {
+    var name_hash: u64;
+    var raw_len: i64;
+    var data: Vec[i64];
+
+    func init() -> ZEntry {
+        var e = ZEntry { };
+        e.name_hash = 0;
+        e.raw_len = 0;
+        e.data = Vec[i64].new();
+        return e;
+    }
+}
+
+# One unpacked entry, or the refusal to unpack one. ok 0 means the blob,
+# the index, or the payload was rejected; the fields mean nothing then.
+class ZOut {
+    var ok: i64;
+    var name_hash: u64;
+    var raw_len: i64;
+
+    func init() -> ZOut {
+        var r = ZOut { };
+        r.ok = 0;
+        r.name_hash = 0;
+        r.raw_len = 0;
+        return r;
+    }
+}
+
+# Pack entries into out: magic, a 16-bit little-endian count, then per
+# entry an 8-byte name hash, 4-byte raw length, 4-byte compressed
+# length, and the compressed bytes. All sizes the reader needs are in the
+# header, so a reader never guesses.
+func zp_pack(entries, out) {
+    var m0 = out.push(ZP_MAGIC0);
+    var m1 = out.push(ZP_MAGIC1);
+    var m2 = out.push(ZP_MAGIC2);
+    var m3 = out.push(ZP_MAGIC3);
+    var m4 = out.push(ZP_MAGIC4);
+    var m5 = out.push(ZP_MAGIC5);
+    var m6 = out.push(ZP_MAGIC6);
+
+    var count = entries.len;
+    var c0 = out.push(count % 256);
+    var c1 = out.push(count / 256);
+
+    var i: i64 = 0;
+    while (i < count) {
+        var e = entries.get(i);
+        # name hash, little-endian, one byte at a time by division
+        var h = e.name_hash;
+        var k: i64 = 0;
+        while (k < 8) {
+            var hb = out.push((h % 256) as i64);
+            h = h / 256;
+            k += 1;
+        }
+        # raw length, 4 bytes little-endian
+        var v = e.raw_len;
+        k = 0;
+        while (k < 4) {
+            var rb = out.push(v % 256);
+            v = v / 256;
+            k += 1;
+        }
+        # compressed length, 4 bytes little-endian
+        var c = e.data.len;
+        k = 0;
+        while (k < 4) {
+            var cb = out.push(c % 256);
+            c = c / 256;
+            k += 1;
+        }
+        # payload
+        var j: i64 = 0;
+        while (j < e.data.len) {
+            var pb = out.push(e.data[j]);
+            j += 1;
+        }
+        i += 1;
+    }
+    return;
+}
+
+# How many entries a blob claims to hold. -1 when the blob is too short
+# or does not carry the magic — never a count for something that is not
+# a bundle.
+func zp_count(blob) -> i64 {
+    if (blob.len < 9) { return -1; }
+    if (blob[0] != ZP_MAGIC0) { return -1; }
+    if (blob[1] != ZP_MAGIC1) { return -1; }
+    if (blob[2] != ZP_MAGIC2) { return -1; }
+    if (blob[3] != ZP_MAGIC3) { return -1; }
+    if (blob[4] != ZP_MAGIC4) { return -1; }
+    if (blob[5] != ZP_MAGIC5) { return -1; }
+    if (blob[6] != ZP_MAGIC6) { return -1; }
+    return blob[7] + (blob[8] * 256);
+}
+
+# Decompress entry index into out, validating everything twice: once
+# against the blob (the walk may not run past it) and once against the
+# entry's own declared raw length (the decompressor's own bounds). The
+# entries before the one wanted are walked, never trusted: their sizes
+# are checked like everyone else's.
+func zp_entry(blob, index: i64, out) -> ZOut {
+    var r = ZOut.init();
+    var count = zp_count(blob);
+    if (count < 0) { return r; }
+    if (index < 0 || index >= count) { return r; }
+
+    var pos: i64 = 9;
+    var i: i64 = 0;
+    while (i < count) {
+        # 16 header bytes must exist in full
+        if (pos + 16 > blob.len) { return r; }
+        var h: u64 = 0;
+        var k: i64 = 7;
+        while (k >= 0) {
+            h = (h * 256) + (blob[pos + k] as u64);
+            k = k - 1;
+        }
+        var raw_len: i64 = 0;
+        k = 3;
+        while (k >= 0) {
+            raw_len = (raw_len * 256) + blob[pos + 8 + k];
+            k = k - 1;
+        }
+        var comp_len: i64 = 0;
+        k = 3;
+        while (k >= 0) {
+            comp_len = (comp_len * 256) + blob[pos + 12 + k];
+            k = k - 1;
+        }
+        if (comp_len < 0) { return r; }
+        if (pos + 16 + comp_len > blob.len) { return r; }
+        if (raw_len < 0 || raw_len > ZP_MAX_ENTRY) { return r; }
+
+        if (i == index) {
+            # the payload starts at pos + 16; decompress it bounded
+            var payload = Vec[i64].new();
+            var j: i64 = 0;
+            while (j < comp_len) {
+                var q1 = payload.push(blob[pos + 16 + j]);
+                j += 1;
+            }
+            var rc = zp_decompress(payload, raw_len, out);
+            if (rc != 0) { return r; }
+            r.ok = 1;
+            r.name_hash = h;
+            r.raw_len = raw_len;
+            return r;
+        }
+        pos = pos + 16 + comp_len;
+        i += 1;
+    }
+    return r;
+}
