@@ -234,7 +234,7 @@ func zp_bytes_equal(a, b) -> bool {
     return true;
 }
 
-# ─── The bundle ─────────────────────────────────────────────────────────────────────
+# ─── The bundle ─────────────────────────────────────────────────────────────
 
 # One named entry. The caller compresses the payload itself (usually with
 # zp_compress) and records the raw length the decompressor will hold it

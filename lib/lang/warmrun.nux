@@ -37,7 +37,7 @@
 # needs no string building and the loader has nothing but digits to
 # validate.
 
-# ─── Hashing ────────────────────────────────────────────────────────────────────────
+# ─── Hashing ────────────────────────────────────────────────────────────────
 
 # The house FNV-1a 64, the same constants std/collections and
 # lang::depgraph2 use. Stage digests are computed with it, so a warm-run
@@ -53,7 +53,7 @@ func wr_fnv(text: &str) -> u64 {
     return h;
 }
 
-# ─── The profile ────────────────────────────────────────────────────────────────────
+# ─── The profile ────────────────────────────────────────────────────────────
 
 # The record of the last run. Parallel tables: one row per stage, rows
 # never move, a stage keeps its slot until the profile is replaced.
@@ -167,7 +167,7 @@ func wr_speedup_per_mille(before: i64, after: i64) -> i64 {
     return (before * 1000) / after;
 }
 
-# ─── The budget ─────────────────────────────────────────────────────────────────────
+# ─── The budget ─────────────────────────────────────────────────────────────
 
 # A tick budget apportioned across stages. amounts[i] is what stage i may
 # spend this run; the apportionment is proportional to what each stage
@@ -262,7 +262,7 @@ func wr_budget(p, target: i64) -> BudgetPlan {
     return b;
 }
 
-# ─── Hardware tiers ─────────────────────────────────────────────────────────────────
+# ─── Hardware tiers ─────────────────────────────────────────────────────────
 
 # The knobs hot loops should run at, derived from two numbers the host
 # actually knows: the cache-line width and the core count. One product,
@@ -332,7 +332,7 @@ func wr_tier(cache_line: i64, cores: i64) -> HwTier {
     return t;
 }
 
-# ─── Persistence ────────────────────────────────────────────────────────────────────
+# ─── Persistence ────────────────────────────────────────────────────────────
 
 # The profile as a digit image. Every field is emitted as a digit run:
 # a length byte, the decimal digits, a 0 separator. The image is
