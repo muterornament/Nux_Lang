@@ -1,0 +1,523 @@
+# lang::warmrun — the second run is the fast one
+#
+# A language that runs in 0.007 the first time and 0.007 again the second
+# time is a language people stop using. Almost all of a run's work is
+# spent on stages whose inputs did not change: the same modules parsed,
+# the same tables built, the same code generated. The fix is a profile:
+# the first run records, for every stage, a digest of its inputs and the
+# ticks it took; the next run consults the record and skips every stage
+# whose digest still matches. On a warm cache the arithmetic the user
+# sees is the one this module exists for —
+#
+#     run 1: 0.007
+#     run 2: 0.002
+#     run 3: and on
+#
+# The pieces:
+#
+#   WarmProfile   the record: per stage, a name hash, the input digest,
+#                 and the ticks the stage cost last time
+#   wr_decide     the replay decision: reuse when the stage is recorded
+#                 and its digest still matches; rework otherwise
+#   wr_budget     apportion a tick budget across stages, weighted by what
+#                 each stage cost last time, in integer math that sums
+#                 exactly to the target
+#   wr_tier       hardware-adaptive knobs: from a cache-line width and a
+#                 core count, a tier index and the batch/unroll/probe
+#                 shapes hot loops should run at
+#   wr_save/wr_load  the profile as a canonical digit image, with a load
+#                 that refuses tampered, truncated or foreign input
+#                 rather than serving a stale decision
+#
+# Time is injected, not measured: the caller supplies ticks, so the
+# numbers are reproducible on every machine and the speedup contract is
+# assertable in a test instead of a benchmark log. Stage names never
+# leave the profile as text — rows are keyed by the FNV hash of the name,
+# the same way the input digests are keyed — so the persistence format
+# needs no string building and the loader has nothing but digits to
+# validate.
+
+# ─── Hashing ────────────────────────────────────────────────────────────────────────
+
+# The house FNV-1a 64, the same constants std/collections and
+# lang::depgraph2 use. Stage digests are computed with it, so a warm-run
+# digest is comparable with a dependency-graph digest.
+func wr_fnv(text: &str) -> u64 {
+    var h: u64 = 14695981039346656037;
+    var i: i64 = 0;
+    while (i < text.len) {
+        h = h ^ (text.byte_at(i) as u64);
+        h = h * 1099511628211;
+        i += 1;
+    }
+    return h;
+}
+
+# ─── The profile ────────────────────────────────────────────────────────────────────
+
+# The record of the last run. Parallel tables: one row per stage, rows
+# never move, a stage keeps its slot until the profile is replaced.
+class WarmProfile {
+    var s_name: Vec[u64];     # FNV of the stage name — the row key
+    var s_digest: Vec[u64];   # digest of the stage's inputs last run
+    var s_ticks: Vec[i64];    # ticks the stage cost last run
+    var run_count: i64;       # how many runs fed this profile
+    var last_total: i64;      # ticks of the most recent recorded run
+
+    func init() -> WarmProfile {
+        var p = WarmProfile { };
+        p.s_name = Vec[u64].new();
+        p.s_digest = Vec[u64].new();
+        p.s_ticks = Vec[i64].new();
+        p.run_count = 0;
+        p.last_total = 0;
+        return p;
+    }
+
+    func stage_count() -> i64 {
+        return this.s_name.len;
+    }
+
+    # Record one stage of a completed run. A repeated name updates its row
+    # rather than duplicating it: two rows for one stage would let the
+    # replay double-count.
+    func record(name: &str, digest: u64, ticks: i64) -> i64 {
+        var key = wr_fnv(name);
+        var i: i64 = 0;
+        while (i < this.s_name.len) {
+            if (this.s_name[i] == key) {
+                this.s_digest[i] = digest;
+                this.s_ticks[i] = ticks;
+                return i;
+            }
+            i += 1;
+        }
+        var id = this.s_name.len;
+        var g1 = this.s_name.push(key);
+        var g2 = this.s_digest.push(digest);
+        var g3 = this.s_ticks.push(ticks);
+        return id;
+    }
+
+    # Ticks of the recorded run so far: the denominator of the speedup
+    # fraction, and the weights for the budget apportionment.
+    func total() -> i64 {
+        var t: i64 = 0;
+        var i: i64 = 0;
+        while (i < this.s_ticks.len) {
+            t = t + this.s_ticks[i];
+            i += 1;
+        }
+        return t;
+    }
+
+    # Close out a run: bump the counter and pin the total. The speedup
+    # contract compares two profiles' totals.
+    func finish_run() -> i64 {
+        this.run_count += 1;
+        this.last_total = this.total();
+        return this.last_total;
+    }
+
+    func index_of(name: &str) -> i64 {
+        var key = wr_fnv(name);
+        var i: i64 = 0;
+        while (i < this.s_name.len) {
+            if (this.s_name[i] == key) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+}
+
+# One replay decision: whether the stage can be skipped, and how many
+# ticks the caller should account for it (0 when reused, the recorded
+# cost when reworked). A stage never recorded is reworked with no ticks
+# to compare against — reuse false, recorded ticks 0.
+class StageVerdict {
+    var reuse: bool;
+    var recorded_ticks: i64;
+
+    func init(reuse: bool, recorded_ticks: i64) -> StageVerdict {
+        var v = StageVerdict { };
+        v.reuse = reuse;
+        v.recorded_ticks = recorded_ticks;
+        return v;
+    }
+}
+
+# The replay decision, and the whole point of the profile: a stage whose
+# inputs hash to the same digest as last run contributes nothing to this
+# run but a comparison. Changed inputs, or a stage the profile never saw,
+# are reworked.
+func wr_decide(p, name: &str, digest_now: u64) -> StageVerdict {
+    var i = p.index_of(name);
+    if (i < 0) { return StageVerdict.init(false, 0); }
+    if (p.s_digest[i] != digest_now) { return StageVerdict.init(false, p.s_ticks[i]); }
+    return StageVerdict.init(true, p.s_ticks[i]);
+}
+
+# The speedup the user feels, in per-mille so integer math stays exact:
+# 1900 means "1.9 times faster", 3000 means three times. A second run
+# that spent nothing at all is capped at 99000 rather than dividing by
+# zero — honest about being capped, wrong about nothing.
+func wr_speedup_per_mille(before: i64, after: i64) -> i64 {
+    if (before <= 0) { return 1000; }
+    if (after <= 0) { return 99000; }
+    return (before * 1000) / after;
+}
+
+# ─── The budget ─────────────────────────────────────────────────────────────────────
+
+# A tick budget apportioned across stages. amounts[i] is what stage i may
+# spend this run; the apportionment is proportional to what each stage
+# cost last time, in integer math, and the amounts sum exactly to the
+# target — the remainder goes to the costliest stages first, which is
+# where a fractional tick buys the most.
+class BudgetPlan {
+    var amounts: Vec[i64];
+    var total: i64;
+    var target: i64;
+
+    func init() -> BudgetPlan {
+        var b = BudgetPlan { };
+        b.amounts = Vec[i64].new();
+        b.total = 0;
+        b.target = 0;
+        return b;
+    }
+
+    func amount_for(stage: i64) -> i64 {
+        if (stage < 0 || stage >= this.amounts.len) { return 0; }
+        return this.amounts[stage];
+    }
+}
+
+# Apportion target ticks across the profile's stages by last run's
+# weights. Zero-weight stages (never recorded) get 0: a stage with no
+# history has no claim on the budget. The sum is exact: the remainder
+# after the proportional split is handed out one tick at a time to the
+# stages in descending cost order, ties by stage order.
+func wr_budget(p, target: i64) -> BudgetPlan {
+    var b = BudgetPlan.init();
+    b.target = target;
+    var n = p.stage_count();
+    if (n == 0) { return b; }
+
+    var weights = Vec[i64].new();
+    var wsum: i64 = 0;
+    var i: i64 = 0;
+    while (i < n) {
+        var w1 = weights.push(p.s_ticks[i]);
+        wsum = wsum + p.s_ticks[i];
+        i += 1;
+    }
+
+    var given: i64 = 0;
+    if (wsum > 0) {
+        i = 0;
+        while (i < n) {
+            var share = (target * weights[i]) / wsum;
+            var a1 = b.amounts.push(share);
+            given = given + share;
+            i += 1;
+        }
+    }
+    else {
+        i = 0;
+        while (i < n) {
+            var a2 = b.amounts.push(0);
+            i += 1;
+        }
+    }
+
+    # hand out what is left, costliest first (ties by stage order). A
+    # stage with no history has no claim: when every remaining weight is
+    # zero, the handout stops and the budget stays under target.
+    var left = target - given;
+    while (left > 0) {
+        var best: i64 = -1;
+        var best_w: i64 = -1;
+        i = 0;
+        while (i < n) {
+            if (weights[i] > best_w) {
+                best_w = weights[i];
+                best = i;
+            }
+            i += 1;
+        }
+        if (best_w <= 0) { break; }
+        b.amounts[best] = b.amounts[best] + 1;
+        weights[best] = weights[best] - 1;
+        if (weights[best] < 0) { weights[best] = 0; }
+        left = left - 1;
+    }
+
+    b.total = 0;
+    i = 0;
+    while (i < n) {
+        b.total = b.total + b.amounts[i];
+        i += 1;
+    }
+    return b;
+}
+
+# ─── Hardware tiers ─────────────────────────────────────────────────────────────────
+
+# The knobs hot loops should run at, derived from two numbers the host
+# actually knows: the cache-line width and the core count. One product,
+# cache_line * cores, drives everything — batch size is the largest
+# power of two not above it, clamped to a span every target can hold;
+# the tier index is which ladder rung that product sits on. The point is
+# not that these numbers are perfect; it is that they are derived from
+# the hardware and pinned by tests, so a target with a wider cache line
+# or more cores automatically runs hotter loops without anyone editing a
+# table.
+class HwTier {
+    var index: i64;       # 0..3
+    var cache_line: i64;
+    var cores: i64;
+    var batch: i64;       # elements per work batch, power of two
+    var unroll: i64;      # iterations per unrolled loop body
+    var probe_start: i64; # initial probe stride for table walks
+
+    func init() -> HwTier {
+        var t = HwTier { };
+        t.index = 0;
+        t.cache_line = 64;
+        t.cores = 1;
+        t.batch = 64;
+        t.unroll = 4;
+        t.probe_start = 0;
+        return t;
+    }
+}
+
+func wr_pow2_floor(n: i64) -> i64 {
+    var p: i64 = 1;
+    while (p * 2 <= n) {
+        p = p * 2;
+    }
+    return p;
+}
+
+func wr_tier(cache_line: i64, cores: i64) -> HwTier {
+    var t = HwTier.init();
+    if (cache_line < 16) { cache_line = 16; }
+    if (cores < 1) { cores = 1; }
+    t.cache_line = cache_line;
+    t.cores = cores;
+
+    var raw = cache_line * cores;
+    if (raw < 256) { t.index = 0; }
+    else {
+        if (raw < 1024) { t.index = 1; }
+        else {
+            if (raw < 4096) { t.index = 2; }
+            else { t.index = 3; }
+        }
+    }
+
+    var batch = wr_pow2_floor(raw);
+    if (batch < 64) { batch = 64; }
+    if (batch > 512) { batch = 512; }
+    t.batch = batch;
+
+    if (t.index == 0) { t.unroll = 4; }
+    else {
+        if (t.index == 1) { t.unroll = 8; }
+        else { t.unroll = 16; }
+    }
+    t.probe_start = t.index;
+    return t;
+}
+
+# ─── Persistence ────────────────────────────────────────────────────────────────────
+
+# The profile as a digit image. Every field is emitted as a digit run:
+# a length byte, the decimal digits, a 0 separator. The image is
+#
+#   [7307, 1701, count run,
+#       name hi run, name lo run, digest hi run, digest lo run, tick run,
+#       ... one row per stage ...]
+#
+# 64-bit values travel as hi/lo 32-bit halves — split by division and
+# remainder, never by shift — so every digit run fits an i64 with room
+# to spare. The image is what a tool writes next to the build and what
+# the next run reads; two identical runs save two identical images.
+
+# The decimal digits of n (n >= 0), most significant first. Returns the
+# digit count; the digits land in out in order.
+func wr_digits_of(n: i64, out) -> i64 {
+    if (n == 0) {
+        var z = out.push(0);
+        return 1;
+    }
+    var rev = Vec[i64].new();
+    var v = n;
+    while (v > 0) {
+        var d = rev.push(v % 10);
+        v = v / 10;
+    }
+    var cnt: i64 = 0;
+    var i = rev.len - 1;
+    while (i >= 0) {
+        var d2 = out.push(rev[i]);
+        cnt += 1;
+        i = i - 1;
+    }
+    return cnt;
+}
+
+# Emit one i64 as a run: length byte, decimal digits, 0 separator.
+func wr_emit_i64(n: i64, out) {
+    var d = Vec[i64].new();
+    var n2 = wr_digits_of(n, d);
+    var e1 = out.push(n2);
+    var i: i64 = 0;
+    while (i < d.len) {
+        var w = out.push(d[i]);
+        i += 1;
+    }
+    var s = out.push(0);
+    return;
+}
+
+# Emit one u64 as two runs (hi 32 bits, lo 32 bits) — split by division
+# and remainder, never by shift — so every digit run fits an i64.
+func wr_emit_u64(v: u64, out) {
+    var hi = (v / 4294967296) as i64;
+    var lo = (v % 4294967296) as i64;
+    var r1 = wr_emit_i64(hi, out);
+    var r2 = wr_emit_i64(lo, out);
+    return;
+}
+
+# The whole profile image, appended to out. Canonical: stage rows in
+# record order, so identical profiles save identical images.
+func wr_save(p, out) {
+    var m1 = out.push(7307);
+    var m2 = out.push(1701);
+    var c1 = wr_emit_i64(p.stage_count(), out);
+    var i: i64 = 0;
+    while (i < p.stage_count()) {
+        var r1 = wr_emit_u64(p.s_name[i], out);
+        var r2 = wr_emit_u64(p.s_digest[i], out);
+        var r3 = wr_emit_i64(p.s_ticks[i], out);
+        i += 1;
+    }
+    return;
+}
+
+# Read one digit run at pos: img[pos] is the digit count, the digits
+# follow, then a 0 separator. Returns the value, or records 1 in bad and
+# returns 0 when the run is malformed — a bad run poisons the load.
+func wr_read_run(img, pos: i64, bad) -> i64 {
+    if (pos >= img.len) {
+        var b1 = bad.push(1);
+        return 0;
+    }
+    var nd = img[pos];
+    if (nd < 1 || nd > 18) {
+        var b2 = bad.push(1);
+        return 0;
+    }
+    if (pos + nd + 1 > img.len) {
+        var b3 = bad.push(1);
+        return 0;
+    }
+    var value: i64 = 0;
+    var i: i64 = 0;
+    while (i < nd) {
+        var d = img[pos + 1 + i];
+        if (d < 0 || d > 9) {
+            var b4 = bad.push(1);
+            return 0;
+        }
+        value = value * 10 + d;
+        i += 1;
+    }
+    if (img[pos + 1 + nd] != 0) {
+        var b5 = bad.push(1);
+        return 0;
+    }
+    return value;
+}
+
+# The loader, and the security boundary. It refuses, with ok = 0, every
+# image that is not exactly what wr_save writes: wrong sentinels, a
+# count that does not match the rows, digits where a separator belongs,
+# a truncated row, trailing bytes. A tampered profile must never become
+# a wrong replay decision, so anything questionable is dropped on the
+# floor and the caller starts from a cold profile.
+class LoadResult {
+    var ok: i64;         # 1 when the image was accepted
+    var profile: WarmProfile;
+
+    func init(ok: i64, p) -> LoadResult {
+        var r = LoadResult { };
+        r.ok = ok;
+        r.profile = p;
+        return r;
+    }
+}
+
+# Position just past a run that starts at pos (length byte + digits +
+# separator).
+func wr_after_run(img, pos: i64) -> i64 {
+    return pos + 1 + img[pos] + 1;
+}
+
+func wr_load(img) -> LoadResult {
+    var p = WarmProfile.init();
+    var bad = Vec[i64].new();
+    if (img.len < 6) { return LoadResult.init(0, p); }
+    if (img[0] != 7307) { return LoadResult.init(0, p); }
+    if (img[1] != 1701) { return LoadResult.init(0, p); }
+
+    var count = wr_read_run(img, 2, bad);
+    if (bad.len > 0) { return LoadResult.init(0, p); }
+    if (count < 0 || count > 4096) { return LoadResult.init(0, p); }
+    var pos = wr_after_run(img, 2);
+
+    var stages: i64 = 0;
+    while (stages < count) {
+        # name hash: hi run, lo run
+        if (pos >= img.len) { return LoadResult.init(0, p); }
+        var nhi = wr_read_run(img, pos, bad);
+        if (bad.len > 0) { return LoadResult.init(0, p); }
+        var pos2 = wr_after_run(img, pos);
+        if (pos2 >= img.len) { return LoadResult.init(0, p); }
+        var nlo = wr_read_run(img, pos2, bad);
+        if (bad.len > 0) { return LoadResult.init(0, p); }
+        var pos3 = wr_after_run(img, pos2);
+        var name_key = ((nhi as u64) * 4294967296) + (nlo as u64);
+
+        # input digest: hi run, lo run
+        if (pos3 >= img.len) { return LoadResult.init(0, p); }
+        var dhi = wr_read_run(img, pos3, bad);
+        if (bad.len > 0) { return LoadResult.init(0, p); }
+        var pos4 = wr_after_run(img, pos3);
+        if (pos4 >= img.len) { return LoadResult.init(0, p); }
+        var dlo = wr_read_run(img, pos4, bad);
+        if (bad.len > 0) { return LoadResult.init(0, p); }
+        var pos5 = wr_after_run(img, pos4);
+        var digest = ((dhi as u64) * 4294967296) + (dlo as u64);
+
+        # ticks: one run
+        if (pos5 >= img.len) { return LoadResult.init(0, p); }
+        var ticks = wr_read_run(img, pos5, bad);
+        if (bad.len > 0) { return LoadResult.init(0, p); }
+        pos = wr_after_run(img, pos5);
+
+        var g1 = p.s_name.push(name_key);
+        var g2 = p.s_digest.push(digest);
+        var g3 = p.s_ticks.push(ticks);
+        stages += 1;
+    }
+
+    if (pos != img.len) { return LoadResult.init(0, p); }
+    p.run_count = 0;
+    p.last_total = p.total();
+    return LoadResult.init(1, p);
+}
